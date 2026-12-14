@@ -1,60 +1,150 @@
+
 name: CICD Pipeline 
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
+
+permissions:
+  contents: read
 
 jobs:
+
+  # STAGE 1: COMPILE AND PREPARE MAVEN CACHE
   compile:
+    name: Compile Application
     runs-on: self-hosted
 
     steps:
-    - uses: actions/checkout@v4
-    - name: Set up JDK 17
-      uses: actions/setup-java@v4
-      with:
-        java-version: '17'
-        distribution: 'temurin'
-        cache: maven
-    - name: Build with Maven
-      run: mvn compile
-      
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+
+      # Download project dependencies and Maven plugin dependencies
+      - name: Prepare Maven Dependencies
+        run: mvn -B -ntp dependency:go-offline dependency:resolve-plugins
+
+      - name: Build with Maven
+        run: mvn -B -ntp clean compile
+
+
+  # STAGE 2: SECURITY SCAN
   security-check:
+    name: Security Scan
     runs-on: self-hosted
     needs: compile
 
     steps:
-    - uses: actions/checkout@v4
-    - name: Trivy Installation
-      run: |
-        sudo apt-get install -y wget apt-transport-https gnupg lsb-release
-        wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
-        echo deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main | sudo tee -a /etc/apt/sources.list.d/trivy.list
-        sudo apt-get update -y
-        sudo apt-get install -y trivy
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-    - name: Trivy FS Scan
-      run: trivy fs --format table -o fs-report.json .
+      - name: Install Trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg lsb-release
 
-    - name: Gitleaks Installation
-      run: sudo apt install gitleaks -y
-    - name: Gitleaks Code Scan
-      run: gitleaks detect source . -r gitleaks-report.json -f json
+          sudo mkdir -p -m 755 /etc/apt/keyrings
 
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | \
+            sudo gpg --dearmor --yes -o /etc/apt/keyrings/trivy.gpg
+
+          sudo chmod 644 /etc/apt/keyrings/trivy.gpg
+
+          echo "deb [signed-by=/etc/apt/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | \
+            sudo tee /etc/apt/sources.list.d/trivy.list
+
+          sudo apt-get update
+          sudo apt-get install -y trivy
+
+          trivy --version
+          
+      - name: Resolve Maven Dependencies
+        run: |
+             mvn -B -ntp dependency:resolve
+             mvn -B -ntp help:effective-pom -Doutput=effective-pom.xml
+
+      # Scan application dependencies, secrets and configurations
+      - name: Trivy Filesystem Scan
+        id: trivy
+        run: |
+          trivy fs \
+            --scanners vuln,secret,misconfig \
+            --severity HIGH,CRITICAL \
+            --format json \
+            --output fs-report.json \
+            .
+
+      # Install Gitleaks
+      - name: Gitleaks Installation
+        run: sudo apt install gitleaks -y
+
+      # - name: Resolve Maven Dependencies
+      #  run: |
+      #      mvn -B -ntp dependency:resolve
+      #      mvn -B -ntp help:effective-pom -Doutput=effective-pom.xml
+
+      # Scan Git repository for secrets
+      - name: Gitleaks Code Scan
+        id: gitleaks
+        run: |
+          gitleaks detect \
+            --source . \
+            --report-format json \
+            --report-path gitleaks-report.json \
+
+      # Upload security reports even when scans fail
+      - name: Upload Security Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: |
+            fs-report.json
+            gitleaks-report.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      # Fail the job if either security scan fails
+      - name: Security Gate
+        if: always()
+        run: |
+          if [[ "${{ steps.trivy.outcome }}" == "failure" || \
+                "${{ steps.gitleaks.outcome }}" == "failure" ]]; then
+            echo "Security checks failed. Please review the reports."
+            exit 1
+          fi
+
+          echo "All security checks passed."
+
+
+  # STAGE 3: UNIT TESTING
   test:
+    name: Unit Testing
     runs-on: self-hosted
     needs: security-check
-    steps:
-    - uses: actions/checkout@v4
-    - name: Set up JDK 17
-      uses: actions/setup-java@v4
-      with:
-        java-version: '17'
-        distribution: 'temurin'
-        cache: maven
-    - name: Unit Test Cases
-      run: mvn test
 
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Execute Unit Tests
+        run: mvn -B -ntp test
+        
   build_project_and_sonar_scan:
     runs-on: self-hosted
     needs: test
@@ -93,7 +183,7 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
 
-  buils_docker_image_and_push:
+  build_docker_image_and_push:
     runs-on: self-hosted
     needs: build_project_and_sonar_scan
     steps:
@@ -113,41 +203,31 @@ jobs:
       uses: docker/setup-qemu-action@v3
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v3
-    - name: Build and Push Docker image
+      
+    # Build image locally without pushing
+    - name: Build Docker Image
       uses: docker/build-push-action@v6
+      env:
+        TMPDIR: /var/tmp/trivy-tmp
       with:
-        context: .
-        push: true
-        tags: adijaiswal/bankapp:latest
-        file: ./Dockerfile
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: true
+          tags: prabhakar32/bankapp:latest
+          cache-dir: /var/tmp/trivy-cache
 
-  deploy_to_kubernetes:
-    runs-on: self-hosted
-    needs: buils_docker_image_and_push
-    steps:
-    - name: Checkout Code
-      uses: actions/checkout@v4
-    - name: Install AWS CLI
-      run: |
-        curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-        unzip awscliv2.zip
-        sudo ./aws/install
-    - name: Configure AWS credentials
-      uses: aws-actions/configure-aws-credentials@v2
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@v0.36.0
       with:
-        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        aws-region: ap-south-1
-    - name: Set up kubectl
-      uses: azure/setup-kubectl@v3
-      with:
-        version: latest
-    - name: Configure kubeconfig
-      run: |
-        mkdir -p $HOME/.kube
-        echo "${{ secrets.EKS_KUBECONFIG }}" > $HOME/.kube/config
-    - name: Deploy to EKS
-      run: |
-        kubectl apply -f ds.yml
+          image-ref: 'docker.io/prabhakar32/bankapp:latest'
+          format: 'table'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
 
-  
+
+      # Push only if the image scan passes
+    - name: Push Docker Image
+      run: |
+         docker push prabhakar32/bankapp:latest
